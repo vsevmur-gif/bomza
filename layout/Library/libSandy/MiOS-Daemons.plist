@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AllowedProcesses</key>
+	<array>
+		<string>com.apple.securityd</string>
+		<string>com.apple.cfprefsd</string>
+		<string>com.apple.containermanagerd</string>
+		<string>com.apple.lsd</string>
+		<string>com.apple.accountsd</string>
+		<string>com.apple.mediaserverd</string>
+		<string>com.apple.springboard</string>
+	</array>
+	<key>Extensions</key>
+	<array>
+		<dict>
+			<key>extension_class</key>
+			<string>com.apple.app-sandbox.read</string>
+			<key>path</key>
+			<string>/var/mobile/Library/Preferences/MiOS</string>
+			<key>type</key>
+			<string>file</string>
+		</dict>
+		<dict>
+			<key>extension_class</key>
+			<string>com.apple.app-sandbox.read</string>
+			<key>path</key>
+			<string>/var/mobile/Containers/Data</string>
+			<key>type</key>
+			<string>file</string>
+		</dict>
+		<dict>
+			<key>extension_class</key>
+			<string>com.apple.app-sandbox.read</string>
+			<key>path</key>
+			<string>/var/containers/Bundle/Application</string>
+			<key>type</key>
+			<string>file</string>
+		</dict>
+		<dict>
+			<key>extension_class</key>
+			<string>com.apple.app-sandbox.read-write</string>
+			<key>path</key>
+			<string>/var/mobile/Library/Preferences/MiOS/daemon-status</string>
+			<key>type</key>
+			<string>file</string>
+		</dict>
+		<dict>
+			<key>extension_class</key>
+			<string>com.apple.app-sandbox.read-write</string>
+			<key>path</key>
+			<string>/var/mobile/Library/MiOS</string>
+			<key>type</key>
+			<string>file</string>
+		</dict>
+	</array>
+</dict>
+</plist>

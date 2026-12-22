@@ -1,0 +1,38 @@
+#!/var/jb/bin/sh
+set -eu
+# /var itself is the normal iOS symlink. Refuse links in the application-owned paths.
+case "${1:-}" in configure) ;; *) exit 0 ;; esac
+PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:${PATH:-/usr/bin:/bin}"
+export PATH
+mios_prefs=/var/mobile/Library/Preferences/MiOS
+mios_logs=/var/mobile/Library/MiOS
+for mios_parent in /var/mobile /var/mobile/Library /var/mobile/Library/Preferences; do
+    if [ -L "$mios_parent" ] || [ ! -d "$mios_parent" ]; then
+        echo "miOS: unexpected preferences parent: $mios_parent" >&2
+        exit 1
+    fi
+done
+for mios_dir in "$mios_logs" "$mios_prefs" "$mios_prefs/apps" "$mios_prefs/daemon-status"; do
+    if [ -L "$mios_dir" ] || { [ -e "$mios_dir" ] && [ ! -d "$mios_dir" ]; }; then
+        echo "miOS: settings path is not a real directory: $mios_dir" >&2
+        exit 1
+    fi
+done
+# Atomic plist replacement requires write access to the directory, even when old files are root-owned.
+# Never recursively change owners or permissions of app containers or existing settings files.
+for mios_dir in "$mios_logs" "$mios_prefs" "$mios_prefs/apps" "$mios_prefs/daemon-status"; do
+    mkdir -p "$mios_dir"
+    chown -h mobile:mobile "$mios_dir"
+    chmod 0755 "$mios_dir"
+done
+
+# The package ships parked filters. Also disable any remaining active legacy
+# filters. The inert app library cannot enforce profile isolation or block
+# ordinary application launches. No system service is restarted here.
+/var/jb/usr/libexec/mios-injection-control disable
+
+# The package manager must never restart securityd, cfprefsd or another
+# critical service while installing an unverified dylib. A userspace reboot
+# during installation could otherwise strand the device before the package
+# manager has returned. Activation is handled separately after validation.
+exit 0

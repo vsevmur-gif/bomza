@@ -1,0 +1,130 @@
+#!/var/jb/bin/sh
+# Reversible miOS-only injection switch. No launchctl or process restart.
+set -eu
+PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+export PATH
+action=${1:-status}
+requested=${2:-}
+case "$action" in status|disable|enable) ;; *) echo 'Usage: mios-injection-control status|disable|enable [module]' >&2; exit 2 ;; esac
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
+mios_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P) || exit 1
+mios_prefs=/var/mobile/Library/Preferences/MiOS
+marker="$mios_prefs/.injection-disabled"
+# Resolve the bootstrap symlink once. Only the two exact physical loader
+# directories below this bootstrap are valid, never arbitrary link targets.
+mios_root=$(CDPATH= cd -P "$mios_root" && pwd -P) || { echo "miOS: cannot resolve bootstrap root" >&2; exit 1; }
+filters="$mios_root/Library/MobileSubstrate/DynamicLibraries"
+alternate="$mios_root/usr/lib/TweakInject"
+if [ ! -e "$filters" ] && [ ! -L "$filters" ]; then
+    filters="$alternate"
+fi
+
+[ -d "$filters" ] || { echo "miOS: loader directory is missing, broken or not a directory" >&2; exit 1; }
+filters=$(CDPATH= cd -P "$filters" && pwd -P) || { echo "miOS: cannot resolve loader directory" >&2; exit 1; }
+case "$filters" in
+    "$mios_root/Library/MobileSubstrate/DynamicLibraries"|"$mios_root/usr/lib/TweakInject") ;;
+    *) echo "miOS: unexpected loader directory target outside the approved paths" >&2; exit 1 ;;
+esac
+[ -r "$filters" ] && [ -x "$filters" ] || { echo "miOS: cannot inspect loader directory" >&2; exit 1; }
+
+# Preflight every target before the first move. Never reuse an occupied slot.
+mios_legacy_target() {
+    slot=0
+    while [ "$slot" -le 32 ]; do
+        target="$1.mios-legacy"
+        [ "$slot" -eq 0 ] || target="$target.$slot"
+        [ ! -L "$target" ] || { echo "Invalid legacy link: $target" >&2; return 1; }
+        [ -e "$target" ] || return 0
+        [ -f "$target" ] || { echo "Invalid legacy path: $target" >&2; return 1; }
+        slot=$((slot + 1))
+    done
+    echo "No free miOS backup slot: $1" >&2
+    return 1
+}
+mios_park_file() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ ! -L "$2" ] && [ ! -e "$2" ] || {
+        echo "miOS: source or backup changed before parking ${1##*/}" >&2; return 1;
+    }
+    # POSIX mv -i, EOF on stdin rejects a conflicting destination. Absolute
+    # paths cannot be interpreted as switches. Check for a skipped move too.
+    mv -i "$1" "$2" </dev/null || {
+        echo "miOS: move failed for ${1##*/}, check directory write permissions" >&2; return 1;
+    }
+    [ ! -e "$1" ] && [ ! -L "$1" ] && [ -f "$2" ] && [ ! -L "$2" ] || {
+        echo "miOS: parking incomplete for ${1##*/}" >&2; return 1;
+    }
+}
+modules='MiOSTweak MiOSSecurityd MiOSCfPrefsd MiOSContainermanagerd MiOSLsd MiOSAccountsd MiOSMediaServerd MiOSSpringBoard'
+if [ -n "$requested" ]; then
+    case " $modules " in *" $requested "*) ;; *) echo 'Unknown miOS module' >&2; exit 2 ;; esac
+    [ "$action" = enable ] || { echo 'Module selection is supported only with enable' >&2; exit 2; }
+fi
+if [ "$action" = status ]; then
+    # A marker records intent only. An upgrade or partial restoration can
+    # leave active filters present alongside that marker.
+    active_count=0; parked_count=0; total=0; states=
+    for module in $modules; do
+        total=$((total + 1))
+        active="$filters/$module.plist"; parked="$active.mios-disabled"
+        if [ -L "$active" ] || [ -L "$parked" ] ||
+           { [ -e "$active" ] && [ ! -f "$active" ]; } ||
+           { [ -e "$parked" ] && [ ! -f "$parked" ]; }; then state=invalid
+        elif [ -f "$active" ] && [ -f "$parked" ]; then state=conflict
+        elif [ -f "$active" ]; then state=active; active_count=$((active_count + 1))
+        elif [ -f "$parked" ]; then state=disabled; parked_count=$((parked_count + 1))
+        else state=missing; fi
+        states="$states$module: $state
+"
+    done
+    if [ "$active_count" = "$total" ]; then overall=enabled
+    elif [ "$parked_count" = "$total" ]; then overall=disabled
+    elif [ "$((active_count + parked_count))" = "$total" ]; then overall=partial
+    else overall=inconsistent; fi
+    printf 'miOS injection: %s\n%s' "$overall" "$states"
+    exit 0
+fi
+[ "$(id -u)" = 0 ] || { echo 'Root required' >&2; exit 1; }
+[ -d "$mios_prefs" ] && [ ! -L "$mios_prefs" ] || { echo 'miOS settings directory unavailable' >&2; exit 1; }
+[ ! -L "$marker" ] || { echo 'Invalid miOS disable marker' >&2; exit 1; }
+for module in $modules; do
+    active="$filters/$module.plist"; parked="$active.mios-disabled"
+    [ ! -L "$active" ] && [ ! -L "$parked" ] || { echo "Invalid filter link: $module" >&2; exit 1; }
+    if [ -f "$active" ] && [ -f "$parked" ]; then
+        mios_legacy_target "$active" || exit 1
+    fi
+    for candidate in "$active" "$parked"; do
+        [ ! -e "$candidate" ] || [ -f "$candidate" ] || { echo "Invalid filter type: $module" >&2; exit 1; }
+    done
+    if [ "$action" = enable ]; then
+        [ ! -e "$active" ] || [ ! -e "$parked" ] || { echo "Conflicting filter copies: $module" >&2; exit 1; }
+    fi
+done
+if [ "$action" = disable ]; then
+    if [ ! -e "$marker" ]; then
+        (set -C; : > "$marker") || exit 1
+    elif [ ! -f "$marker" ]; then
+        echo 'Invalid miOS marker type' >&2
+        exit 1
+    fi
+    for module in $modules; do
+        active="$filters/$module.plist"
+        if [ -f "$active" ]; then
+            target="$active.mios-disabled"
+            [ ! -e "$target" ] || mios_legacy_target "$active" || exit 1
+            mios_park_file "$active" "$target" || exit 1
+        fi
+    done
+    echo 'miOS filters disabled for future process launches; running processes are unchanged.'
+else
+    for module in $modules; do
+        [ -z "$requested" ] || [ "$module" = "$requested" ] || continue
+        active="$filters/$module.plist"; parked="$active.mios-disabled"
+        [ ! -f "$parked" ] || mv -- "$parked" "$active"
+    done
+    if [ -z "$requested" ]; then
+        rm -f -- "$marker"
+        echo 'miOS filters restored for future process launches; running processes are unchanged.'
+    else
+        echo "Only $requested restored for future process launches; other miOS modules remain parked."
+    fi
+fi

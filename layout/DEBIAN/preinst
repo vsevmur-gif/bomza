@@ -1,0 +1,110 @@
+#!/var/jb/bin/sh
+# Before unpack, stop matching new process launches. Never load a dylib.
+set -eu
+PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin
+export PATH
+case "${1:-}" in install|upgrade) ;; *) exit 0 ;; esac
+mios_root=/var/jb
+# Resolve the bootstrap symlink once. Only the two exact physical loader
+# directories below this bootstrap are valid, never arbitrary link targets.
+mios_root=$(CDPATH= cd -P "$mios_root" && pwd -P) || { echo "miOS: cannot resolve bootstrap root" >&2; exit 1; }
+mios_park_filters() {
+filters="$mios_root/Library/MobileSubstrate/DynamicLibraries"
+alternate="$mios_root/usr/lib/TweakInject"
+if [ ! -e "$filters" ] && [ ! -L "$filters" ]; then
+    filters="$alternate"
+fi
+[ -e "$filters" ] || [ -L "$filters" ] || return 0
+[ -d "$filters" ] || { echo "miOS: loader directory is missing, broken or not a directory" >&2; exit 1; }
+filters=$(CDPATH= cd -P "$filters" && pwd -P) || { echo "miOS: cannot resolve loader directory" >&2; exit 1; }
+case "$filters" in
+    "$mios_root/Library/MobileSubstrate/DynamicLibraries"|"$mios_root/usr/lib/TweakInject") ;;
+    *) echo "miOS: unexpected loader directory target outside the approved paths" >&2; exit 1 ;;
+esac
+[ -r "$filters" ] && [ -x "$filters" ] || { echo "miOS: cannot inspect loader directory" >&2; exit 1; }
+# Preflight every target before the first move. Never reuse an occupied slot.
+mios_legacy_target() {
+    slot=0
+    while [ "$slot" -le 32 ]; do
+        target="$1.mios-legacy"
+        [ "$slot" -eq 0 ] || target="$target.$slot"
+        [ ! -L "$target" ] || { echo "Invalid legacy link: $target" >&2; return 1; }
+        [ -e "$target" ] || return 0
+        [ -f "$target" ] || { echo "Invalid legacy path: $target" >&2; return 1; }
+        slot=$((slot + 1))
+    done
+    echo "No free miOS backup slot: $1" >&2
+    return 1
+}
+mios_park_file() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ ! -L "$2" ] && [ ! -e "$2" ] || {
+        echo "miOS: source or backup changed before parking ${1##*/}" >&2; return 1;
+    }
+    # POSIX mv -i, EOF on stdin rejects a conflicting destination. Absolute
+    # paths cannot be interpreted as switches. Check for a skipped move too.
+    mv -i "$1" "$2" </dev/null || {
+        echo "miOS: move failed for ${1##*/}, check directory write permissions" >&2; return 1;
+    }
+    [ ! -e "$1" ] && [ ! -L "$1" ] && [ -f "$2" ] && [ ! -L "$2" ] || {
+        echo "miOS: parking incomplete for ${1##*/}" >&2; return 1;
+    }
+}
+modules='MiOSTweak MiOSSecurityd MiOSCfPrefsd MiOSContainermanagerd MiOSLsd MiOSAccountsd MiOSMediaServerd MiOSSpringBoard'
+for module in $modules; do
+    active="$filters/$module.plist"
+    for file in "$active" "$active.mios-disabled"; do
+        [ ! -L "$file" ] || { echo "miOS preinst: refusing linked filter ${file##*/}" >&2; exit 1; }
+        [ ! -e "$file" ] || [ -f "$file" ] || { echo "miOS preinst: invalid file type ${file##*/}" >&2; exit 1; }
+    done
+    [ ! -f "$active" ] || mios_legacy_target "$active" || exit 1
+done
+for module in $modules; do
+    active="$filters/$module.plist"
+    if [ -f "$active" ]; then
+        mios_legacy_target "$active" || exit 1
+        mios_park_file "$active" "$target" || exit 1
+    fi
+done
+}
+mios_park_filters
+
+# New processes may start during unpack, before postinst runs. Prepare only
+# missing log and report directories. Never change existing settings or modes.
+mios_mobile=/var/mobile
+mios_library="$mios_mobile/Library"
+mios_logs="$mios_library/MiOS"
+mios_prefs="$mios_library/Preferences/MiOS"
+mios_status="$mios_prefs/daemon-status"
+for parent in "$mios_mobile" "$mios_library" "$mios_library/Preferences"; do
+    if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+        echo "miOS preinst: unexpected parent: $parent" >&2
+        exit 1
+    fi
+done
+for directory in "$mios_logs" "$mios_prefs" "$mios_status"; do
+    if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
+        echo "miOS preinst: unexpected directory: $directory" >&2
+        exit 1
+    fi
+done
+# /var itself is the standard iOS alias. Pin the physical working directory
+# before mkdir and chown, and refuse a redirected parent or child.
+mios_var=$(CDPATH= cd -P "${mios_mobile%/*}" && pwd -P)
+mios_prepare_directory() (
+    base=${1%/*}
+    leaf=${1##*/}
+    physical="$mios_var/mobile${base#"$mios_mobile"}"
+    CDPATH= cd -P "$base" && [ "$(pwd -P)" = "$physical" ] || exit 1
+    [ ! -L "$leaf" ] || exit 1
+    [ ! -d "$leaf" ] || exit 0
+    mkdir -m 0755 "$leaf" || exit 1
+    [ ! -L "$leaf" ] && CDPATH= cd -P "$leaf" && [ "$(pwd -P)" = "$physical/$leaf" ] || exit 1
+    chown -h mobile:mobile .
+)
+for directory in "$mios_logs" "$mios_prefs" "$mios_status"; do
+    mios_prepare_directory "$directory" || {
+        echo "miOS preinst: cannot prepare directory: $directory" >&2
+        exit 1
+    }
+done
+exit 0

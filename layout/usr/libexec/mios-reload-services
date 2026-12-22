@@ -1,0 +1,106 @@
+#!/var/jb/bin/sh
+# One-shot rootless package activation. Never installed as a persistent daemon.
+# Only existing, explicitly named Apple jobs are restarted. No killall fallback.
+set -u
+MIOS_PACKAGE_VERSION='1.5.19'
+PATH="/var/jb/usr/bin:/var/jb/bin:${PATH:-/usr/bin:/bin}"
+export PATH
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
+mios_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P) || exit 1
+PATH="$mios_root/usr/bin:$mios_root/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+[ "$(id -u)" = 0 ] || exit 1
+log_dir="$mios_root/var/log"
+[ ! -L "$log_dir" ] || exit 1
+mkdir -p "$log_dir" || exit 1
+log="$log_dir/mios-service-reload.log"
+[ ! -L "$log" ] || exit 1
+umask 022
+exec >>"$log" 2>&1
+printf '\nmiOS %s activation: %s\n' "$MIOS_PACKAGE_VERSION" "$(date)"
+work=$(mktemp -d "${TMPDIR:-/tmp}/mios-activation.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' TERM INT
+
+# Bound launchctl calls so a stuck service/domain cannot stall the installer or
+# prevent attempts for the other modules. Only the command child is timed out.
+bounded() {
+    seconds=$1; shift
+    "$@" >"$work/command.out" 2>&1 &
+    child=$!
+    elapsed=0
+    while kill -0 "$child" 2>/dev/null; do
+        if [ "$elapsed" -ge "$seconds" ]; then
+            kill -TERM "$child" 2>/dev/null || :
+            sleep 1
+            kill -KILL "$child" 2>/dev/null || :
+            wait "$child" 2>/dev/null || :
+            cat "$work/command.out"
+            printf 'TIMEOUT (%ss): %s\n' "$seconds" "$*"
+            return 124
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    wait "$child"; result=$?
+    cat "$work/command.out"
+    return "$result"
+}
+query=$(command -v dpkg-query) || { echo 'ERROR: dpkg-query missing'; exit 1; }
+# configure runs before dpkg commits the package's installed state. Wait for that
+# commit, rather than restarting SpringBoard while postinst still executes.
+ready=0
+for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+    status=$("$query" -W '-f=${Status}' com.mios.tweak 2>/dev/null) || status=''
+    version=$("$query" -W '-f=${Version}' com.mios.tweak 2>/dev/null) || version=''
+    if [ "$status" = 'install ok installed' ] && [ "$version" = "$MIOS_PACKAGE_VERSION" ]; then ready=1; break; fi
+    sleep 1
+ done
+[ "$ready" = 1 ] || { echo 'ERROR: expected package did not finish configuring; no services touched'; exit 1; }
+launchctl=''
+for candidate in "$mios_root/bin/launchctl" "$mios_root/usr/bin/launchctl" /bin/launchctl /usr/bin/launchctl; do
+    if [ -x "$candidate" ]; then launchctl=$candidate; break; fi
+ done
+[ -n "$launchctl" ] || { echo 'ERROR: launchctl missing'; exit 1; }
+mobile_uid=$(id -u mobile 2>/dev/null) || { echo 'ERROR: mobile UID unavailable'; exit 1; }
+case "$mobile_uid" in ''|*[!0-9]*) echo 'ERROR: invalid mobile UID'; exit 1;; esac
+printf 'launchctl: %s; mobile UID: %s\n' "$launchctl" "$mobile_uid"
+failed=0
+restart_group() {
+    service=$1; shift
+    found=0
+    for target in "$@"; do
+        # Use exit status only; launchctl print's text is not a stable API.
+        if bounded 5 "$launchctl" print "$target" >"$work/probe.out" 2>&1; then
+            found=1
+            printf 'RESTART %s: %s\n' "$service" "$target"
+            if bounded 12 "$launchctl" kickstart -k -p "$target"; then
+                printf 'OK %s: launchd accepted start/restart\n' "$service"
+                return 0
+            else
+                code=$?
+                printf 'FAILED %s: target=%s exit=%s\n' "$service" "$target" "$code"
+            fi
+        else
+            code=$?
+            printf 'UNAVAILABLE %s: target=%s exit=%s\n' "$service" "$target" "$code"
+            cat "$work/probe.out"
+        fi
+    done
+    printf 'NOT ACTIVATED %s: existing-target-found=%s\n' "$service" "$found"
+    failed=$((failed + 1))
+    return 0
+}
+restart_group containermanagerd system/com.apple.containermanagerd
+restart_group securityd system/com.apple.securityd
+restart_group cfprefsd-system system/com.apple.cfprefsd.xpc.daemon system/com.apple.cfprefsd
+restart_group cfprefsd-mobile system/com.apple.cfprefsd.xpc.agent user/foreground/com.apple.cfprefsd.xpc.agent "gui/$mobile_uid/com.apple.cfprefsd.xpc.agent" "user/$mobile_uid/com.apple.cfprefsd.xpc.agent"
+restart_group lsd system/com.apple.lsd user/foreground/com.apple.lsd "gui/$mobile_uid/com.apple.lsd" "user/$mobile_uid/com.apple.lsd"
+restart_group accountsd system/com.apple.accountsd user/foreground/com.apple.accountsd "gui/$mobile_uid/com.apple.accountsd" "user/$mobile_uid/com.apple.accountsd"
+restart_group mediaserverd system/com.apple.mediaserverd
+# Do not restart SpringBoard from a package installer. The user can reopen the
+# jailbreak with injection enabled after the package is installed and the
+# interface is stable. A failed SpringBoard hook must not strand the installer.
+printf 'SpringBoard: deferred until the next normal userspace start.\n'
+printf 'Activation finished: %s service group(s) not activated.\n' "$failed"
+[ "$failed" = 0 ]

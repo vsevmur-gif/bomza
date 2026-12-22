@@ -1,0 +1,8 @@
+Package: com.mios.tweak
+Name: MiOS Rollback
+Version: 1.5.19-3
+Architecture: iphoneos-arm64
+Maintainer: miOS
+Section: Utilities
+Description: Removes the miOS app and injected modules on upgrade. Keeps user settings. No service restart or application isolation.
+Depends: firmware (>= 15.3)

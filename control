@@ -1,0 +1,9 @@
+Package: com.mios.tweak
+Name: MiOS Recovery
+Version: 1.5.19
+Architecture: iphoneos-arm64
+Description: Recovery only. No application injection or profile isolation. All filters parked before packaging.
+Maintainer: miOS
+Author: miOS
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 15.3), com.opa334.libsandy (>= 1.1.6), com.opa334.libundirect (>= 1.1.5)
